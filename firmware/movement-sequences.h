@@ -46,6 +46,10 @@ extern void delayWithFace(unsigned long ms);
 extern void enterIdle();
 extern bool pressingCheck(String cmd, int ms);
 
+//changed from original
+extern bool pressingCheck(String cmd, int ms);
+extern void onGaitCycleComplete();
+
 // Pose/animation prototypes
 void runRestPose();
 void runStandPose(int face = 1);
@@ -365,6 +369,8 @@ inline void runWalkPose() {
     setServoAngle(R3, 143);
     setServoAngle(L4, 148);
     if (!pressingCheck("forward", frameDelay)) return;
+
+    onGaitCycleComplete();
   }
 
   runStandPose(1);
@@ -408,6 +414,8 @@ inline void runWalkBackward() {
     setServoAngle(R3, 143);
     setServoAngle(L4, 148);
     if (!pressingCheck("backward", frameDelay)) return;
+
+    onGaitCycleComplete();
   }
 
   runStandPose(1);
@@ -451,6 +459,8 @@ inline void runTurnLeft() {
     setServoAngle(R3, 143);
     setServoAngle(L4, 148);
     if (!pressingCheck("left", frameDelay)) return;
+
+    onGaitCycleComplete();
   }
 
   runStandPose(1);
@@ -491,6 +501,8 @@ inline void runTurnRight() {
     setServoAngle(R3, 143);
     setServoAngle(L4, 148);
     if (!pressingCheck("right", frameDelay)) return;
+
+    onGaitCycleComplete();
   }
 
   runStandPose(1);
