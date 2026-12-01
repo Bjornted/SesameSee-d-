@@ -22,6 +22,12 @@
 #define NETWORK_PASS ""  // Your WiFi password
 #define ENABLE_NETWORK_MODE false  // Set to true to enable network connection attempts
 
+// --- Vision Pi-over-WiFi Safety Limits ---
+static const unsigned long VISION_MAX_DURATION_MS        = 3000; // Max duration_ms per discrete command
+static const int           VISION_MAX_CYCLES             = 4;    // Max gait cycles per discrete command
+static const unsigned long VISION_CONTINUOUS_WATCHDOG_MS = 1500; // Auto-stop continuous motion if Pi goes silent
+static const unsigned long VISION_HARD_CEILING_MS        = 4500; // Hard cap on any single vision move
+
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
 #define OLED_RESET -1
@@ -63,6 +69,18 @@ bool idleActive = false;
 bool idleBlinkActive = false;
 unsigned long nextIdleBlinkMs = 0;
 uint8_t idleBlinkRepeatsLeft = 0;
+
+// Vision Pi-over-WiFi Controller State
+bool visionActive = false;
+bool visionMotionBusy = false;
+bool inMotionExecution = false;
+bool visionWatchdogTripped = false;
+long visionLastSeq = -1;
+String visionLastAction = "STOP";
+int visionCyclesRemaining = 0;
+unsigned long visionStepStartMs = 0;
+unsigned long visionStepDurationMs = 0;
+unsigned long visionLastPacketMs = 0;
 
 // WiFi Info Scrolling
 unsigned long lastInputTime = 0;
@@ -204,6 +222,11 @@ void exitIdle();
 void updateIdleBlink();
 int getFaceFpsForName(const String& faceName);
 bool pressingCheck(String cmd, int ms);
+void onGaitCycleComplete();
+void resetVisionState();
+void updateVisionControl();
+void handleVisionCommand();
+void handleVisionStatus();
 void handleGetSettings();
 void handleSetSettings();
 void handleGetStatus();
@@ -223,6 +246,242 @@ void showWifiInfoNow();
 void updateWifiSetup();
 void finishWifiSetup(const String& err);
 
+// --- Lightweight Flat-JSON Field Parsers (No External Library Needed) ---
+static String extractJsonString(const String& body, const char* key) {
+  String pattern = String("\"") + key + "\"";
+  int kPos = body.indexOf(pattern);
+  if (kPos < 0) return "";
+  int colon = body.indexOf(':', kPos + pattern.length());
+  if (colon < 0) return "";
+  int i = colon + 1;
+  while (i < (int)body.length() && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' || body[i] == '\n')) i++;
+  if (i >= (int)body.length() || body[i] != '"') return "";
+  int start = i + 1;
+  int end = body.indexOf('"', start);
+  if (end < 0) return "";
+  return body.substring(start, end);
+}
+
+static long extractJsonLong(const String& body, const char* key, long fallback, bool* found = nullptr) {
+  if (found) *found = false;
+  String pattern = String("\"") + key + "\"";
+  int kPos = body.indexOf(pattern);
+  if (kPos < 0) return fallback;
+  int colon = body.indexOf(':', kPos + pattern.length());
+  if (colon < 0) return fallback;
+  int i = colon + 1;
+  while (i < (int)body.length() && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' || body[i] == '\n')) i++;
+  int start = i;
+  if (i < (int)body.length() && body[i] == '-') i++;
+  int digitStart = i;
+  while (i < (int)body.length() && isdigit((unsigned char)body[i])) i++;
+  if (i == digitStart) return fallback;
+  if (found) *found = true;
+  return body.substring(start, i).toInt();
+}
+
+static bool isGaitCommand(const String& cmd) {
+  return (cmd == "forward" || cmd == "backward" || cmd == "left" || cmd == "right");
+}
+
+void resetVisionState() {
+  visionActive = false;
+  visionCyclesRemaining = 0;
+  visionStepDurationMs = 0;
+  visionWatchdogTripped = false;
+}
+
+// Called at the end of each complete gait cycle in movement-sequences.h
+void onGaitCycleComplete() {
+  if (visionActive && visionCyclesRemaining > 0) {
+    visionCyclesRemaining--;
+    if (visionCyclesRemaining == 0) {
+      currentCommand = "";
+      visionActive = false;
+      visionLastAction = "STOP";
+    }
+  }
+}
+
+// Non-blocking timer & watchdog enforcement (safe to call from loop() and pressingCheck())
+void updateVisionControl() {
+  if (!visionActive) return;
+
+  unsigned long now = millis();
+  bool gaitRunning = isGaitCommand(currentCommand);
+  if (!gaitRunning) return;
+
+  // 1. Timed discrete step completed
+  if (visionStepDurationMs > 0 && (now - visionStepStartMs >= visionStepDurationMs)) {
+    currentCommand = "";
+    visionStepDurationMs = 0;
+    visionCyclesRemaining = 0;
+    visionActive = false;
+    visionLastAction = "STOP";
+    return;
+  }
+
+  // 2. Continuous mode watchdog (no duration_ms and no cycles specified)
+  bool continuousMode = (visionStepDurationMs == 0 && visionCyclesRemaining == 0);
+  if (continuousMode && (now - visionLastPacketMs >= VISION_CONTINUOUS_WATCHDOG_MS)) {
+    currentCommand = "";
+    visionActive = false;
+    visionWatchdogTripped = true;
+    visionLastAction = "STOP";
+    Serial.println(F("VISION WATCHDOG: continuous command timed out -> STOP"));
+    return;
+  }
+
+  // 3. Hard ceiling safety watchdog for any vision motion
+  if (now - visionStepStartMs >= VISION_HARD_CEILING_MS) {
+    currentCommand = "";
+    visionStepDurationMs = 0;
+    visionCyclesRemaining = 0;
+    visionActive = false;
+    visionWatchdogTripped = true;
+    visionLastAction = "STOP";
+    Serial.println(F("VISION WATCHDOG: hard duration ceiling hit -> STOP"));
+  }
+}
+
+// POST /api/vision
+// Example payloads:
+//   {"action":"FORWARD","cycles":2,"seq":14}
+//   {"action":"TURN_LEFT","duration_ms":600,"seq":15}
+//   {"action":"STOP","seq":16}
+//   {"action":"HEARTBEAT","seq":17}
+void handleVisionCommand() {
+  if (server.method() != HTTP_POST) {
+    server.send(405, "application/json", "{\"ack\":false,\"error\":\"method_not_allowed\"}");
+    return;
+  }
+
+  String body = server.arg("plain");
+  if (body.length() == 0) {
+    server.send(400, "application/json", "{\"ack\":false,\"error\":\"empty_body\"}");
+    return;
+  }
+
+  String action = extractJsonString(body, "action");
+  if (action.length() == 0) {
+    action = extractJsonString(body, "command"); // convenience fallback
+  }
+  action.toUpperCase();
+
+  bool hasSeq = false;
+  long seq = extractJsonLong(body, "seq", visionLastSeq + 1, &hasSeq);
+  if (!hasSeq) {
+    seq = extractJsonLong(body, "sequence_number", visionLastSeq + 1);
+  }
+
+  bool hasDur = false;
+  long dur = extractJsonLong(body, "duration_ms", 0, &hasDur);
+  if (!hasDur) {
+    dur = extractJsonLong(body, "duration", 0, &hasDur);
+  }
+
+  bool hasCycles = false;
+  long cycles = extractJsonLong(body, "cycles", 0, &hasCycles);
+  if (!hasCycles) {
+    cycles = extractJsonLong(body, "magnitude", 0, &hasCycles);
+  }
+
+  String face = extractJsonString(body, "face");
+  if (face.length() > 0) {
+    setFace(face);
+  }
+
+  if (dur < 0) dur = 0;
+  if ((unsigned long)dur > VISION_MAX_DURATION_MS) dur = (long)VISION_MAX_DURATION_MS;
+  if (cycles < 0) cycles = 0;
+  if (cycles > VISION_MAX_CYCLES) cycles = VISION_MAX_CYCLES;
+
+  unsigned long now = millis();
+  visionLastPacketMs = now;
+  visionLastSeq = seq;
+  recordInput();
+
+  if (action == "HEARTBEAT") {
+    String resp = "{\"ack\":true,\"seq\":" + String(visionLastSeq) +
+                  ",\"action\":\"" + visionLastAction +
+                  "\",\"busy\":" + String(visionMotionBusy ? "true" : "false") +
+                  ",\"watchdog_tripped\":" + String(visionWatchdogTripped ? "true" : "false") + "}";
+    server.send(200, "application/json", resp);
+    return;
+  }
+
+  visionWatchdogTripped = false;
+
+  if (action == "STOP") {
+    currentCommand = "";
+    visionActive = false;
+    visionCyclesRemaining = 0;
+    visionStepDurationMs = 0;
+    visionLastAction = "STOP";
+    if (!inMotionExecution) {
+      visionMotionBusy = false;
+    }
+  } else if (action == "STAND" || action == "REST") {
+    visionActive = false;
+    visionCyclesRemaining = 0;
+    visionStepDurationMs = 0;
+    visionLastAction = action;
+    currentCommand = (action == "STAND") ? "stand" : "rest";
+    visionMotionBusy = true;
+    exitIdle();
+  } else {
+    String mappedCmd = "";
+    if (action == "FORWARD")                        mappedCmd = "forward";
+    else if (action == "BACKWARD")                  mappedCmd = "backward";
+    else if (action == "TURN_LEFT" || action == "LEFT")   mappedCmd = "left";
+    else if (action == "TURN_RIGHT" || action == "RIGHT") mappedCmd = "right";
+    else {
+      server.send(400, "application/json", "{\"ack\":false,\"error\":\"unknown_action\"}");
+      return;
+    }
+
+    visionLastAction = (mappedCmd == "left") ? "TURN_LEFT"
+                     : (mappedCmd == "right") ? "TURN_RIGHT"
+                     : action;
+    visionActive = true;
+    visionStepStartMs = now;
+    if (cycles > 0) {
+      visionCyclesRemaining = (int)cycles;
+      visionStepDurationMs = 0;
+    } else if (dur > 0) {
+      visionCyclesRemaining = 0;
+      visionStepDurationMs = (unsigned long)dur;
+    } else {
+      // Neither cycles nor duration_ms given -> continuous until STOP or watchdog
+      visionCyclesRemaining = 0;
+      visionStepDurationMs = 0;
+    }
+
+    currentCommand = mappedCmd;
+    visionMotionBusy = true;
+    exitIdle();
+  }
+
+  String resp = "{\"ack\":true,\"seq\":" + String(visionLastSeq) +
+                ",\"action\":\"" + visionLastAction +
+                "\",\"cycles\":" + String(visionCyclesRemaining) +
+                ",\"duration_ms\":" + String(visionStepDurationMs) +
+                ",\"busy\":" + String(visionMotionBusy ? "true" : "false") + "}";
+  server.send(200, "application/json", resp);
+}
+
+// GET /api/vision/status
+void handleVisionStatus() {
+  String resp = "{\"action\":\"" + visionLastAction +
+                "\",\"currentCommand\":\"" + currentCommand +
+                "\",\"busy\":" + String(visionMotionBusy ? "true" : "false") +
+                ",\"cycles_remaining\":" + String(visionCyclesRemaining) +
+                ",\"last_seq\":" + String(visionLastSeq) +
+                ",\"watchdog_tripped\":" + String(visionWatchdogTripped ? "true" : "false") +
+                ",\"uptime_ms\":" + String(millis()) + "}";
+  server.send(200, "application/json", resp);
+}
+
 void handleRoot() {
   server.send(200, "text/html", index_html);
 }
@@ -230,18 +489,21 @@ void handleRoot() {
 void handleCommandWeb() {
   // We send 200 OK immediately so the web browser doesn't hang waiting for animation to finish
   if (server.hasArg("pose")) {
+    resetVisionState();
     currentCommand = server.arg("pose");
     recordInput();
     exitIdle();
     server.send(200, "text/plain", "OK"); 
   } 
   else if (server.hasArg("go")) {
+    resetVisionState();
     currentCommand = server.arg("go");
     recordInput();
     exitIdle();
     server.send(200, "text/plain", "OK");
   } 
   else if (server.hasArg("stop")) {
+    resetVisionState();
     currentCommand = "";
     recordInput();
     server.send(200, "text/plain", "OK");
@@ -290,6 +552,7 @@ void handleGetStatus() {
   String json = "{";
   json += "\"currentCommand\":\"" + currentCommand + "\",";
   json += "\"currentFace\":\"" + currentFaceName + "\",";
+  json += "\"busy\":" + String(visionMotionBusy ? "true" : "false") + ",";
   json += "\"networkConnected\":" + String(networkConnected ? "true" : "false") + ",";
   json += "\"apIP\":\"" + WiFi.softAPIP().toString() + "\"";
   if (networkConnected) {
@@ -374,6 +637,7 @@ void handleApiCommand() {
   }
   
   // Execute command
+  resetVisionState();
   if (command == "stop") {
     currentCommand = "";
     recordInput();
@@ -718,6 +982,10 @@ void setup() {
   server.on("/api/status", handleGetStatus);
   server.on("/api/command", handleApiCommand);
 
+  // Vision Pi closed-loop control endpoints
+  server.on("/api/vision", handleVisionCommand);
+  server.on("/api/vision/status", HTTP_GET, handleVisionStatus);
+
   // WiFi provisioning endpoints (runtime network setup from the web UI)
   server.on("/api/wifi/scan", handleWifiScan);
   server.on("/api/wifi/connect", handleWifiConnect);
@@ -746,7 +1014,7 @@ void setup() {
   // Show rest face on startup without moving motors
   setFace("rest");
   
-  Serial.println(F("HTTP server & Captive Portal started."));
+  Serial.println(F("HTTP server, Captive Portal & Vision API started."));
 }
 
 void loop() {
@@ -755,12 +1023,16 @@ void loop() {
   
   server.handleClient();
   updateWifiSetup();
+  updateVisionControl();
   updateAnimatedFace();
   updateIdleBlink();
   updateWifiInfoScroll();
 
   if (currentCommand != "") {
     String cmd = currentCommand;
+    inMotionExecution = true;
+    visionMotionBusy = true;
+
     if (cmd == "forward") runWalkPose();
     else if (cmd == "backward") runWalkBackward();
     else if (cmd == "left") runTurnLeft();
@@ -780,6 +1052,13 @@ void loop() {
     else if (cmd == "shrug") runShrugPose();
     else if (cmd == "dead") runDeadPose();
     else if (cmd == "crab") runCrabPose();
+    else { currentCommand = ""; }
+
+    inMotionExecution = false;
+    // Clear busy only if another command wasn't queued mid-stride
+    if (currentCommand == "") {
+      visionMotionBusy = false;
+    }
   }
   
   // Serial CLI for debugging (can be used to diagnose servo position issues and wiring)
@@ -1058,16 +1337,17 @@ void setServoAngle(uint8_t channel, int angle) {
 
 bool pressingCheck(String cmd, int ms) {
   unsigned long start = millis();
-  while (millis() - start < ms) {
+  do {
     server.handleClient();
     dnsServer.processNextRequest();
+    updateVisionControl();
     updateAnimatedFace();
     if (currentCommand != cmd) {
       runStandPose(1);
       return false;
     }
     yield();
-  }
+  } while (millis() - start < (unsigned long)ms);
   return true;
 }
 
