@@ -1,11 +1,9 @@
-//more information about changes made to the file in the comment of this commit
-
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Wire.h>
-#include <ESP32Servo.h>
+#include <Adafruit_PWMServoDriver.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "face-bitmaps.h"
@@ -30,29 +28,30 @@ static const int           VISION_MAX_CYCLES             = 4;    // Max gait cyc
 static const unsigned long VISION_CONTINUOUS_WATCHDOG_MS = 1500; // Auto-stop continuous motion if Pi goes silent
 static const unsigned long VISION_HARD_CEILING_MS        = 4500; // Hard cap on any single vision move
 
+// --- Shared I2C Bus (S2 Mini) ---
+#define I2C_SDA 33
+#define I2C_SCL 35
+
+// --- OLED Configuration (I2C 0x3C) ---
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
 #define OLED_RESET -1
 #define OLED_I2C_ADDR 0x3C
 
-// I2C Pins for Distro Board V2 / V3
-//#define I2C_SDA 8
-//#define I2C_SCL 9
-
-// I2C Pins for Distro Board V1
-//#define I2C_SDA 21
-//#define I2C_SCL 22
-
-// I2C Pins for S2 Mini Board
-#define I2C_SDA 33
-#define I2C_SCL 35
-
+// --- PCA9685 Servo Driver Configuration (I2C 0x40) ---
+#define PCA9685_I2C_ADDR 0x40
+#define PCA9685_OSC_FREQ 27000000  // Standard Adafruit oscillator calibration for writeMicroseconds()
+#define SERVO_PWM_FREQ   50        // 50 Hz standard analog/digital RC servo period (20 ms)
+// Matches original Sesame 0-180 deg pulse bounds (trim to ~500-2500 if MG90S/SG90 hits end-stops)
+#define SERVO_MIN_US     732
+#define SERVO_MAX_US     2929
 
 // DNS Server for Captive Portal
 DNSServer dnsServer;
 const byte DNS_PORT = 53;
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+Adafruit_PWMServoDriver pwm(PCA9685_I2C_ADDR, Wire);
 WebServer server(80);
 
 // Global state for animations
@@ -111,29 +110,21 @@ bool wifiRestoreApOnly = false;      // drop the station iface again after an AP
 const uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
 const uint32_t WIFI_SETUP_START_DELAY_MS = 300;  // let the HTTP response flush before the AP channel may hop
 
-// Servo Pins for Distro Board
 // ======================================================================
-// Pin numbers are coorisponding to the ESP32 GPIO pins and may differ based on which board you use.
-// If you are using a different board, please adjust the servoPins array accordingly.
+// PCA9685 Channel Map (0-15) matching movement-sequences.h ServoName order:
+// Index:   0   1   2   3   4   5   6   7
+// Joint:  R1, R2, L1, L2, R4, R3, L3, L4
 // ======================================================================
-Servo servos[8];
-// Sesame Distro Board V3 Pinout [NEW]
-//const int servoPins[8] = {4, 5, 6, 7, 10, 11, 12, 13};
+const uint8_t servoChannels[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+bool pca9685Ready = false;
 
-// Sesame Distro Board V2 Pinout (Legacy)
-//const int servoPins[8] = {4, 5, 6, 7, 15, 16, 17, 18};
-
-// Sesame Distro Board V1 Pinout (Legacy)
-//const int servoPins[8] = {15, 2, 23, 19, 4, 16, 17, 18};
-
-// Lolin S2 Mini Pinout
-const int servoPins[8] = {1, 2, 4, 6, 8, 10, 13, 14};
-
-// Subtrim values for each servo (offset in degrees)
+// ======================================================================
+// DEMO SURFACE TUNING — paste your measured values here before final commit
+// Order: {R1, R2, L1, L2, R4, R3, L3, L4} (use Serial CLI `subtrim save`)
+// ======================================================================
 int8_t servoSubtrim[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-
-// Animation constants
+// Gait timing (increase e.g. 120–160 ms if top-mounted Pi causes wobble or slip)
 int frameDelay = 100;
 int walkCycles = 10;
 int motorCurrentDelay = 20; // ms delay between motor movements to prevent over-current
@@ -310,8 +301,7 @@ void updateVisionControl() {
   if (!visionActive) return;
 
   unsigned long now = millis();
-  bool gaitRunning = isGaitCommand(currentCommand);
-  if (!gaitRunning) return;
+  if (!isGaitCommand(currentCommand)) return;
 
   // 1. Timed discrete step completed
   if (visionStepDurationMs > 0 && (now - visionStepStartMs >= visionStepDurationMs)) {
@@ -366,7 +356,7 @@ void handleVisionCommand() {
 
   String action = extractJsonString(body, "action");
   if (action.length() == 0) {
-    action = extractJsonString(body, "command"); // convenience fallback
+    action = extractJsonString(body, "command");
   }
   action.toUpperCase();
 
@@ -433,8 +423,8 @@ void handleVisionCommand() {
     exitIdle();
   } else {
     String mappedCmd = "";
-    if (action == "FORWARD")                        mappedCmd = "forward";
-    else if (action == "BACKWARD")                  mappedCmd = "backward";
+    if (action == "FORWARD")                              mappedCmd = "forward";
+    else if (action == "BACKWARD")                        mappedCmd = "backward";
     else if (action == "TURN_LEFT" || action == "LEFT")   mappedCmd = "left";
     else if (action == "TURN_RIGHT" || action == "RIGHT") mappedCmd = "right";
     else {
@@ -454,7 +444,6 @@ void handleVisionCommand() {
       visionCyclesRemaining = 0;
       visionStepDurationMs = (unsigned long)dur;
     } else {
-      // Neither cycles nor duration_ms given -> continuous until STOP or watchdog
       visionCyclesRemaining = 0;
       visionStepDurationMs = 0;
     }
@@ -480,6 +469,7 @@ void handleVisionStatus() {
                 ",\"cycles_remaining\":" + String(visionCyclesRemaining) +
                 ",\"last_seq\":" + String(visionLastSeq) +
                 ",\"watchdog_tripped\":" + String(visionWatchdogTripped ? "true" : "false") +
+                ",\"pca9685_ready\":" + String(pca9685Ready ? "true" : "false") +
                 ",\"uptime_ms\":" + String(millis()) + "}";
   server.send(200, "application/json", resp);
 }
@@ -495,15 +485,15 @@ void handleCommandWeb() {
     currentCommand = server.arg("pose");
     recordInput();
     exitIdle();
-    server.send(200, "text/plain", "OK"); 
-  } 
+    server.send(200, "text/plain", "OK");
+  }
   else if (server.hasArg("go")) {
     resetVisionState();
     currentCommand = server.arg("go");
     recordInput();
     exitIdle();
     server.send(200, "text/plain", "OK");
-  } 
+  }
   else if (server.hasArg("stop")) {
     resetVisionState();
     currentCommand = "";
@@ -555,6 +545,7 @@ void handleGetStatus() {
   json += "\"currentCommand\":\"" + currentCommand + "\",";
   json += "\"currentFace\":\"" + currentFaceName + "\",";
   json += "\"busy\":" + String(visionMotionBusy ? "true" : "false") + ",";
+  json += "\"pca9685Ready\":" + String(pca9685Ready ? "true" : "false") + ",";
   json += "\"networkConnected\":" + String(networkConnected ? "true" : "false") + ",";
   json += "\"apIP\":\"" + WiFi.softAPIP().toString() + "\"";
   if (networkConnected) {
@@ -570,24 +561,24 @@ void handleApiCommand() {
     server.send(405, "application/json", "{\"error\":\"Method not allowed\"}");
     return;
   }
-  
+
   String body = server.arg("plain");
-  
+
   Serial.println("API Command received:");
   Serial.println(body);
-  
+
   // Check for face-only command (no movement)
   int faceOnlyStart = body.indexOf("\"face\":\"");
   if (faceOnlyStart == -1) {
     faceOnlyStart = body.indexOf("\"face\": \"");
   }
-  
+
   // If we have a face but no command field, it's face-only
   bool faceOnly = (faceOnlyStart > 0 && body.indexOf("\"command\":") == -1 && body.indexOf("\"command\": ") == -1);
-  
+
   String command = "";
   String face = "";
-  
+
   // Parse face
   if (faceOnlyStart > 0) {
     faceOnlyStart = body.indexOf("\"", faceOnlyStart + 6) + 1;
@@ -598,46 +589,46 @@ void handleApiCommand() {
       Serial.println(face);
     }
   }
-  
+
   // Parse command (if not face-only)
   if (!faceOnly) {
     int cmdStart = body.indexOf("\"command\":\"");
     if (cmdStart == -1) {
       cmdStart = body.indexOf("\"command\": \"");
     }
-    
+
     if (cmdStart == -1) {
       Serial.println("Error: command field not found");
       server.send(400, "application/json", "{\"error\":\"Missing command field\"}");
       return;
     }
-    
+
     cmdStart = body.indexOf("\"", cmdStart + 10) + 1;
     int cmdEnd = body.indexOf("\"", cmdStart);
-    
+
     if (cmdEnd <= cmdStart) {
       Serial.println("Error: invalid command format");
       server.send(400, "application/json", "{\"error\":\"Invalid command format\"}");
       return;
     }
-    
+
     command = body.substring(cmdStart, cmdEnd);
     Serial.print("Parsed command: ");
     Serial.println(command);
   }
-  
+
   // Set face if provided
   if (face.length() > 0) {
     setFace(face);
   }
-  
+
   // If face-only, just acknowledge
   if (faceOnly) {
     recordInput();
     server.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"Face updated\"}");
     return;
   }
-  
+
   // Execute command
   resetVisionState();
   if (command == "stop") {
@@ -917,8 +908,8 @@ void handleNotFound() {
 void setup() {
   Serial.begin(115200);
   randomSeed(micros());
-  
-  // I2C Init for ESP32
+
+  // Shared I2C Bus Init (OLED 0x3C + PCA9685 0x40 on S2 Mini GPIO 33/35)
   Wire.begin(I2C_SDA, I2C_SCL);
 
   // OLED Init
@@ -926,13 +917,31 @@ void setup() {
     Serial.println(F("SSD1306 allocation failed."));
     while (1);
   }
-  
+
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
-  display.setCursor(0,0);
+  display.setCursor(0, 0);
   display.println(F("Setting up WiFi..."));
   display.display();
+
+  // PCA9685 Init (probe first so missing wiring logs clearly without hanging)
+  Wire.beginTransmission(PCA9685_I2C_ADDR);
+  if (Wire.endTransmission() == 0) {
+    pwm.begin();
+    pwm.setOscillatorFrequency(PCA9685_OSC_FREQ);
+    pwm.setPWMFreq(SERVO_PWM_FREQ);
+    delay(10);
+    // Keep all 8 servo outputs off on startup (no sudden jump on power-up)
+    for (int i = 0; i < 8; i++) {
+      pwm.setPWM(servoChannels[i], 0, 0);
+    }
+    pca9685Ready = true;
+    Serial.println(F("PCA9685 initialized at 0x40 (50 Hz)."));
+  } else {
+    pca9685Ready = false;
+    Serial.println(F("WARNING: PCA9685 not found at 0x40! Check SDA=33, SCL=35, VCC=3V3, GND."));
+  }
 
   // --- WIFI CONFIGURATION ---
   // Don't write credentials to NVS flash: runtime WiFi setup is session-only
@@ -949,11 +958,11 @@ void setup() {
     WiFi.mode(WIFI_AP);
     Serial.println("Network mode disabled. Running in AP-only mode.");
   }
-  
+
   // --- ACCESS POINT CONFIGURATION ---
   WiFi.softAP(AP_SSID, AP_PASS);
   IPAddress myIP = WiFi.softAPIP();
-  
+
   Serial.print("AP Created. IP: ");
   Serial.println(myIP);
 
@@ -979,7 +988,7 @@ void setup() {
   server.on("/cmd", handleCommandWeb);
   server.on("/getSettings", handleGetSettings);
   server.on("/setSettings", handleSetSettings);
-  
+
   // API endpoints for network communication
   server.on("/api/status", handleGetStatus);
   server.on("/api/command", handleApiCommand);
@@ -992,37 +1001,24 @@ void setup() {
   server.on("/api/wifi/scan", handleWifiScan);
   server.on("/api/wifi/connect", handleWifiConnect);
   server.on("/api/wifi/status", handleWifiStatus);
-  
+
   // Catch-all route for captive portal
   // This ensures any URL redirects to the controller page
   // (except /api/* paths, which get a JSON 404 — see handleNotFound)
   server.onNotFound(handleNotFound);
-  
+
   server.begin();
 
-  // PWM Init
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
-  ESP32PWM::allocateTimer(3);
-  
-  for (int i = 0; i < 8; i++) {
-    servos[i].setPeriodHertz(50);
-    // Map 0-180 to approx 732-2929us
-    servos[i].attach(servoPins[i], 732, 2929);
-  }
-  delay(10);
-  
   // Show rest face on startup without moving motors
   setFace("rest");
-  
-  Serial.println(F("HTTP server, Captive Portal & Vision API started."));
+
+  Serial.println(F("HTTP server, Captive Portal, Vision API & PCA9685 started."));
 }
 
 void loop() {
   // Process DNS requests for captive portal
   dnsServer.processNextRequest();
-  
+
   server.handleClient();
   updateWifiSetup();
   updateVisionControl();
@@ -1062,7 +1058,7 @@ void loop() {
       visionMotionBusy = false;
     }
   }
-  
+
   // Serial CLI for debugging (can be used to diagnose servo position issues and wiring)
   if (Serial.available()) {
     static char command_buffer[32];
@@ -1329,10 +1325,11 @@ void updateIdleBlink() {
 }
 
 // ====== HELPERS ======
-void setServoAngle(uint8_t channel, int angle) { 
-  if (channel < 8) {
+void setServoAngle(uint8_t channel, int angle) {
+  if (channel < 8 && pca9685Ready) {
     int adjustedAngle = constrain(angle + servoSubtrim[channel], 0, 180);
-    servos[channel].write(adjustedAngle);
+    uint16_t pulseUs = (uint16_t)map(adjustedAngle, 0, 180, SERVO_MIN_US, SERVO_MAX_US);
+    pwm.writeMicroseconds(servoChannels[channel], pulseUs);
     delayWithFace(motorCurrentDelay);
   }
 }
@@ -1373,33 +1370,33 @@ void updateWifiInfoScroll() {
     }
     return;
   }
-  
+
   unsigned long now = millis();
-  
+
   // Check if 30 seconds have passed without input
   if (!showingWifiInfo && (now - lastInputTime >= 30000)) {
     showingWifiInfo = true;
     wifiScrollPos = 0;
     lastWifiScrollMs = now;
   }
-  
+
   if (!showingWifiInfo) return;
-  
+
   // Update scroll every 150ms
   if (now - lastWifiScrollMs >= 150) {
     lastWifiScrollMs = now;
-    
+
     // Clear and redraw with current face in background
     display.clearDisplay();
-    
+
     // Draw the face bitmap in the background
     if (currentFaceFrames != nullptr && currentFaceFrameCount > 0) {
       display.drawBitmap(0, 0, currentFaceFrames[currentFaceFrameIndex], 128, 64, SSD1306_WHITE);
     }
-    
+
     // Draw black bar for text background on top row
     display.fillRect(0, 0, 128, 10, SSD1306_BLACK);
-    
+
     // Draw scrolling text
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
@@ -1407,9 +1404,9 @@ void updateWifiInfoScroll() {
     display.setCursor(-wifiScrollPos, 1);
     display.print(wifiInfoText);
     display.setTextWrap(true);
-    
+
     display.display();
-    
+
     // Advance scroll position
     wifiScrollPos += 2;
     if (wifiScrollPos >= (int)(wifiInfoText.length() * 6)) {
