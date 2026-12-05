@@ -45,9 +45,6 @@ extern void setFaceWithMode(const String& faceName, FaceAnimMode mode);
 extern void delayWithFace(unsigned long ms);
 extern void enterIdle();
 extern bool pressingCheck(String cmd, int ms);
-
-//changed from original
-extern bool pressingCheck(String cmd, int ms);
 extern void onGaitCycleComplete();
 
 // Pose/animation prototypes
