@@ -1,40 +1,25 @@
 #!/usr/bin/env python3
+#!/usr/bin/env python3
 """
-Sesame See(d) - Live Closed-Loop Vision-to-Gait Runner
+Sesame See(d) - Integrated Closed-Loop Vision-to-Gait Runner
 
-Captures stationary frames from the Pi/USB camera, estimates AprilTag heading
-and distance, runs the SEARCH/ALIGN/APPROACH/STOP/TARGET_LOST state machine,
-and sends bounded gait commands to the ESP32 over Wi-Fi (/api/vision).
+Wires software/vision/target_acquisition.py directly into
+software/control/vision_controller.py and the ESP32 /api/vision HTTP server.
 
-Prerequisites:
-    pip install opencv-contrib-python numpy requests
-    # Raspberry Pi CSI camera (Bookworm): sudo apt install python3-picamera2
-
-Network Setup (live runs):
-    Connect the Pi/laptop Wi-Fi to the ESP32 Access Point:
-        SSID: Sesame-Controller | Pass: 12345678 | Default URL: http://192.168.4.1
+Expected layout:
+    software/run_closed_loop.py
+    software/vision/{target_acquisition.py, target_observation.py, camera_calibration.json}
+    software/control/vision_controller.py
 
 How to Run (from repository root):
-    1. Vision dry-run (no robot movement; verify tag detection & pose):
-       python3 software/run_closed_loop.py --dry-run --tag-size-m 0.10 --tag-family tag36h11
+    1. Vision dry-run (reads Pi MJPEG stream, no robot movement):
+       python3 software/run_closed_loop.py --dry-run
 
     2. Live closed-loop run (prop robot off table first to verify turn direction):
-       python3 software/run_closed_loop.py --tag-size-m 0.10 --calib software/vision/calibration.npz --target-dist 0.40
+       python3 software/run_closed_loop.py --target-dist 0.40
 
-    3. Recorded evaluation trial (saves CSV log, JSONL observations, and HUD MP4):
-       python3 software/run_closed_loop.py --tag-size-m 0.10 --calib software/vision/calibration.npz --trial-name trial_01 --record-video
-
-Common Flags:
-    --camera-backend picamera2   Use Raspberry Pi CSI camera instead of OpenCV V4L2/USB
-    --flip-heading               Invert heading sign if robot turns away from the tag
-    --headless                   Disable OpenCV preview window (use over SSH)
-    --mode fallback              Use image-centering + apparent tag size instead of 3D PnP
-    --enable-search              Turn toward last seen direction after sustained target loss
-    --esp-url http://<ip>        Override ESP32 IP if running in Station mode
-
-Controls & Outputs:
-    - Press 'q', ESC, or Ctrl+C at any time to send an immediate emergency STOP.
-    - Trial logs and annotated videos are saved to software/logs/.
+    3. Recorded evaluation trial (saves CSV, raw JSONL, and HUD MP4 to software/logs/):
+       python3 software/run_closed_loop.py --target-dist 0.40 --trial-name trial_01 --record-video
 """
 
 from __future__ import annotations
@@ -44,7 +29,9 @@ import csv
 import json
 import math
 import signal
+import statistics
 import sys
+import threading
 import time
 from dataclasses import asdict
 from datetime import datetime
@@ -54,314 +41,172 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-# Allow running from repo root (`python3 software/run_closed_loop.py`) or inside `software/`
+# Resolve imports whether modules live in software/vision + software/control or alongside this file
 SCRIPT_DIR = Path(__file__).resolve().parent
-CONTROL_DIR = SCRIPT_DIR / "control"
-if str(CONTROL_DIR) not in sys.path:
-    sys.path.insert(0, str(CONTROL_DIR))
+for candidate in (SCRIPT_DIR / "vision", SCRIPT_DIR / "control", SCRIPT_DIR):
+    if candidate.is_dir() and str(candidate) not in sys.path:
+        sys.path.insert(0, str(candidate))
 
+import target_acquisition as ta  # noqa: E402
+from target_observation import TargetObservation as VisionObservation  # noqa: E402
 from vision_controller import (  # noqa: E402
     ControllerConfig,
     Esp32Client,
     MotionCommand,
     State,
-    TargetObservation,
     VisionController,
 )
 
 
 # -----------------------------
-# 1. Camera Backends
+# 1. Fresh-Frame Camera Reader
 # -----------------------------
 
-class CameraSource:
-    """Unified wrapper for OpenCV VideoCapture (USB/V4L2/stream) and Picamera2."""
-
-    def __init__(self, backend: str, source: str, width: int, height: int, fps: int):
-        self.backend = backend
-        self._cap = None
-        self._picam2 = None
-
-        if backend == "picamera2":
-            from picamera2 import Picamera2  # type: ignore
-
-            self._picam2 = Picamera2()
-            cfg = self._picam2.create_preview_configuration(
-                main={"size": (width, height), "format": "RGB888"}
-            )
-            self._picam2.configure(cfg)
-            self._picam2.start()
-            time.sleep(0.5)  # Let auto-exposure settle
-        else:
-            src: int | str = int(source) if source.isdigit() else source
-            self._cap = cv2.VideoCapture(src)
-            if not self._cap.isOpened():
-                raise RuntimeError(f"Failed to open camera source: {source}")
-            self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-            self._cap.set(cv2.CAP_PROP_FPS, fps)
-            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
-    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
-        if self._picam2 is not None:
-            rgb = self._picam2.capture_array()
-            if rgb is None:
-                return False, None
-            return True, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        assert self._cap is not None
-        return self._cap.read()
-
-    def flush(self, count: int) -> None:
-        """Drain buffered frames captured while Sesame was still moving."""
-        for _ in range(max(0, count)):
-            if self._cap is not None:
-                self._cap.grab()
-            elif self._picam2 is not None:
-                self._picam2.capture_array()
-
-    def close(self) -> None:
-        if self._cap is not None:
-            self._cap.release()
-        if self._picam2 is not None:
-            self._picam2.stop()
-
-
-# -----------------------------
-# 2. Calibration Loader
-# -----------------------------
-
-def load_calibration(
-    calib_path: Optional[Path], frame_w: int, frame_h: int, hfov_deg: float
-) -> Tuple[np.ndarray, np.ndarray, bool]:
+class LiveCameraReader:
     """
-    Loads (K, dist, is_calibrated) from .npz, .json, or OpenCV .yaml/.yml.
-    Falls back to a pinhole approximation from horizontal FOV if omitted.
+    Continuously drains OpenCV VideoCapture (MJPEG stream or USB webcam) or
+    Picamera2 on a background thread so stop-and-look capture never reads
+    stale frames queued while Sesame was walking.
     """
-    if calib_path is not None:
-        suffix = calib_path.suffix.lower()
-        if suffix == ".npz":
-            data = np.load(calib_path)
-            K = next(data[k] for k in ("K", "camera_matrix", "mtx") if k in data)
-            dist = next(data[k] for k in ("dist", "dist_coeffs", "distortion_coefficients") if k in data)
-            return np.asarray(K, dtype=np.float64), np.asarray(dist, dtype=np.float64), True
 
-        if suffix == ".json":
-            data = json.loads(calib_path.read_text(encoding="utf-8"))
-            K = next(data[k] for k in ("K", "camera_matrix", "mtx") if k in data)
-            dist = next(data[k] for k in ("dist", "dist_coeffs", "distortion_coefficients") if k in data)
-            return np.asarray(K, dtype=np.float64), np.asarray(dist, dtype=np.float64), True
-
-        if suffix in (".yaml", ".yml", ".xml"):
-            fs = cv2.FileStorage(str(calib_path), cv2.FILE_STORAGE_READ)
-            try:
-                K = None
-                for key in ("K", "camera_matrix", "mtx"):
-                    node = fs.getNode(key)
-                    if not node.empty():
-                        K = node.mat()
-                        break
-                dist = None
-                for key in ("dist", "dist_coeffs", "distortion_coefficients"):
-                    node = fs.getNode(key)
-                    if not node.empty():
-                        dist = node.mat()
-                        break
-                if K is None or dist is None:
-                    raise KeyError(f"Could not find camera_matrix/K and dist in {calib_path}")
-                return np.asarray(K, dtype=np.float64), np.asarray(dist, dtype=np.float64), True
-            finally:
-                fs.release()
-
-        raise ValueError(f"Unsupported calibration file format: {calib_path}")
-
-    # Approximate pinhole intrinsics for quick bench testing before calibration
-    fx = (frame_w / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)
-    K = np.array(
-        [[fx, 0.0, frame_w / 2.0], [0.0, fx, frame_h / 2.0], [0.0, 0.0, 1.0]],
-        dtype=np.float64,
-    )
-    dist = np.zeros((5, 1), dtype=np.float64)
-    print(
-        f"[WARN] No --calib file provided; using approximate pinhole intrinsics "
-        f"(hfov={hfov_deg:.1f} deg, fx={fx:.1f} px)."
-    )
-    return K, dist, False
-
-
-# -----------------------------
-# 3. AprilTag Pose / Fallback Estimator
-# -----------------------------
-
-APRILTAG_DICTS = {
-    "tag16h5": cv2.aruco.DICT_APRILTAG_16h5,
-    "tag25h9": cv2.aruco.DICT_APRILTAG_25h9,
-    "tag36h10": cv2.aruco.DICT_APRILTAG_36h10,
-    "tag36h11": cv2.aruco.DICT_APRILTAG_36h11,
-}
-
-
-class AprilTagPoseEstimator:
     def __init__(
         self,
-        family: str,
-        tag_size_m: float,
-        K: np.ndarray,
-        dist: np.ndarray,
-        target_id: Optional[int] = None,
-        mode: str = "pose",
-        max_reproj_px: float = 3.0,
+        backend: str,
+        source: str,
+        expected_size: Tuple[int, int],
     ):
-        if family not in APRILTAG_DICTS:
-            raise ValueError(f"Unknown AprilTag family '{family}'. Choose from {list(APRILTAG_DICTS)}")
+        self.backend = backend
+        self.source = source
+        self.expected_size = expected_size
 
-        self.tag_size_m = tag_size_m
-        self.K = K
-        self.dist = dist
-        self.target_id = target_id
-        self.mode = mode  # "pose" (PnP) or "fallback" (image-centering + apparent size)
-        self.max_reproj_px = max_reproj_px
+        self._stop = threading.Event()
+        self._cond = threading.Condition()
+        self._latest_frame: Optional[np.ndarray] = None
+        self._latest_ts: float = 0.0
+        self._latest_seq: int = 0
+        self._error: Optional[str] = None
+        self._thread = threading.Thread(target=self._loop, name="sesame-cam-reader", daemon=True)
 
-        dict_id = APRILTAG_DICTS[family]
-        if hasattr(cv2.aruco, "getPredefinedDictionary"):
-            self._dict = cv2.aruco.getPredefinedDictionary(dict_id)
-            self._params = cv2.aruco.DetectorParameters()
-            self._detector = cv2.aruco.ArucoDetector(self._dict, self._params)
-        else:
-            self._dict = cv2.aruco.Dictionary_get(dict_id)
-            self._params = cv2.aruco.DetectorParameters_create()
-            self._detector = None
+    def start(self) -> None:
+        self._thread.start()
 
-        # OpenCV SOLVEPNP_IPPE_SQUARE corner convention: TL, TR, BR, BL in object frame
-        h = tag_size_m / 2.0
-        self._obj_pts = np.array(
-            [[-h, h, 0.0], [h, h, 0.0], [h, -h, 0.0], [-h, -h, 0.0]],
-            dtype=np.float64,
-        )
+    def _loop(self) -> None:
+        cap = None
+        picam2 = None
+        try:
+            if self.backend == "picamera2":
+                from picamera2 import Picamera2  # type: ignore
 
-    def _detect_raw(self, gray: np.ndarray):
-        if self._detector is not None:
-            corners, ids, _ = self._detector.detectMarkers(gray)
-        else:
-            corners, ids, _ = cv2.aruco.detectMarkers(gray, self._dict, parameters=self._params)
-        return corners, ids
+                picam2 = Picamera2()
+                cfg = picam2.create_preview_configuration(
+                    main={"size": self.expected_size, "format": "RGB888"}
+                )
+                picam2.configure(cfg)
+                picam2.start()
+                time.sleep(0.5)
+            else:
+                src: int | str = int(self.source) if self.source.isdigit() else self.source
+                cap = cv2.VideoCapture(src)
+                if not cap.isOpened():
+                    raise RuntimeError(f"Could not open camera source: {self.source!r}")
+                if isinstance(src, int):
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.expected_size[0])
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.expected_size[1])
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-    def _estimate_fallback(self, img_pts: np.ndarray) -> Tuple[float, float, float]:
-        """Image-based centering + tag-width distance fallback."""
-        cx = float(np.mean(img_pts[:, 0]))
-        fx = float(self.K[0, 0])
-        u0 = float(self.K[0, 2])
-        heading_rad = math.atan2(cx - u0, fx)
+            while not self._stop.is_set():
+                if picam2 is not None:
+                    rgb = picam2.capture_array()
+                    if rgb is None or rgb.size == 0:
+                        continue
+                    frame = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                else:
+                    assert cap is not None
+                    ok, frame = cap.read()
+                    if not ok or frame is None or frame.size == 0:
+                        raise RuntimeError(f"Lost video stream from {self.source!r}")
 
-        # Average top and bottom edge pixel lengths
-        top_w = float(np.linalg.norm(img_pts[1] - img_pts[0]))
-        bot_w = float(np.linalg.norm(img_pts[2] - img_pts[3]))
-        px_width = max(1.0, 0.5 * (top_w + bot_w))
-        distance_m = (fx * self.tag_size_m) / px_width
-        return heading_rad, distance_m, 0.90
+                actual_size = (frame.shape[1], frame.shape[0])
+                if actual_size != self.expected_size:
+                    raise RuntimeError(
+                        f"Camera frame size {actual_size} differs from calibration size {self.expected_size}"
+                    )
 
-    def detect(
-        self, frame_bgr: np.ndarray, timestamp_s: float
-    ) -> Tuple[TargetObservation, dict]:
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        corners, ids = self._detect_raw(gray)
+                now = time.monotonic()
+                with self._cond:
+                    self._latest_frame = frame
+                    self._latest_ts = now
+                    self._latest_seq += 1
+                    self._cond.notify_all()
+        except Exception as exc:
+            with self._cond:
+                self._error = str(exc)
+                self._cond.notify_all()
+        finally:
+            if cap is not None:
+                cap.release()
+            if picam2 is not None:
+                picam2.stop()
 
-        meta = {"tag_id": None, "corners": None, "reproj_px": None, "method": "none"}
-        if ids is None or len(ids) == 0:
-            return TargetObservation(timestamp_s, False, None, None, 0.0), meta
+    def read_fresh(
+        self, after_ts: float, last_seq: int = 0, timeout_s: float = 3.0
+    ) -> Tuple[np.ndarray, float, int]:
+        """Block until a frame captured at or after `after_ts` with seq > last_seq arrives."""
+        deadline = time.monotonic() + timeout_s
+        with self._cond:
+            while True:
+                if self._error is not None:
+                    raise RuntimeError(self._error)
+                if (
+                    self._latest_frame is not None
+                    and self._latest_ts >= after_ts
+                    and self._latest_seq > last_seq
+                ):
+                    return self._latest_frame.copy(), self._latest_ts, self._latest_seq
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out waiting for a fresh frame from {self.source!r}")
+                self._cond.wait(timeout=remaining)
 
-        # Choose requested tag ID, or pick the largest visible tag
-        chosen_idx = None
-        best_area = -1.0
-        for idx, raw_id in enumerate(ids.flatten()):
-            tid = int(raw_id)
-            if self.target_id is not None and tid != self.target_id:
-                continue
-            pts = corners[idx].reshape(4, 2)
-            area = float(cv2.contourArea(pts.astype(np.float32)))
-            if area > best_area:
-                best_area = area
-                chosen_idx = idx
-
-        if chosen_idx is None:
-            return TargetObservation(timestamp_s, False, None, None, 0.0), meta
-
-        img_pts = corners[chosen_idx].reshape(4, 2).astype(np.float64)
-        meta["tag_id"] = int(ids.flatten()[chosen_idx])
-        meta["corners"] = img_pts
-
-        if self.mode == "fallback":
-            heading, dist_m, conf = self._estimate_fallback(img_pts)
-            meta["method"] = "fallback"
-            return TargetObservation(timestamp_s, True, heading, dist_m, conf), meta
-
-        # 3D Pose via IPPE_SQUARE PnP
-        ok, rvec, tvec = cv2.solvePnP(
-            self._obj_pts,
-            img_pts,
-            self.K,
-            self.dist,
-            flags=cv2.SOLVEPNP_IPPE_SQUARE,
-        )
-        if not ok:
-            heading, dist_m, conf = self._estimate_fallback(img_pts)
-            meta["method"] = "fallback_pnp_fail"
-            return TargetObservation(timestamp_s, True, heading, dist_m, conf * 0.85), meta
-
-        tx, ty, tz = [float(v) for v in tvec.flatten()]
-        proj, _ = cv2.projectPoints(self._obj_pts, rvec, tvec, self.K, self.dist)
-        reproj_px = float(np.mean(np.linalg.norm(proj.reshape(4, 2) - img_pts, axis=1)))
-        meta["reproj_px"] = reproj_px
-
-        # Automatic fallback if pose is physically invalid or reprojection spikes
-        if tz <= 0.05 or reproj_px > self.max_reproj_px:
-            heading, dist_m, conf = self._estimate_fallback(img_pts)
-            meta["method"] = "fallback_reproj"
-            return TargetObservation(timestamp_s, True, heading, dist_m, min(conf, 0.80)), meta
-
-        # Camera +X right, +Z forward -> positive heading_error_rad means tag is to the RIGHT
-        heading_rad = math.atan2(tx, tz)
-        distance_m = math.hypot(tx, tz)
-        confidence = float(max(0.0, min(1.0, math.exp(-reproj_px / 4.0))))
-        meta["method"] = "pnp"
-
-        return TargetObservation(timestamp_s, True, heading_rad, distance_m, confidence), meta
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
 
 # -----------------------------
-# 4. HUD Overlay Renderer
+# 2. HUD Overlay Renderer
 # -----------------------------
 
 def draw_hud(
     frame_bgr: np.ndarray,
-    obs: TargetObservation,
+    obs: VisionObservation,
     cmd: MotionCommand,
-    meta: dict,
+    points: Optional[np.ndarray],
     step_num: int,
     dry_run: bool,
+    valid_count: int,
+    sample_count: int,
 ) -> np.ndarray:
     vis = frame_bgr.copy()
     h, w = vis.shape[:2]
 
-    # Center vertical crosshair
     cv2.line(vis, (w // 2, 0), (w // 2, h), (100, 100, 100), 1)
 
-    # Detected AprilTag outline & center
-    if meta.get("corners") is not None:
-        pts = meta["corners"].astype(np.int32).reshape((-1, 1, 2))
+    if points is not None:
+        pts = np.rint(points).astype(np.int32).reshape((-1, 1, 2))
         cv2.polylines(vis, [pts], True, (0, 255, 0), 2)
-        c = np.mean(meta["corners"], axis=0).astype(int)
-        cv2.circle(vis, (int(c[0]), int(c[1])), 5, (0, 255, 255), -1)
-        cv2.line(vis, (w // 2, int(c[1])), (int(c[0]), int(c[1])), (0, 255, 255), 2)
+        center = np.rint(points.mean(axis=0)).astype(int)
+        cv2.circle(vis, (int(center[0]), int(center[1])), 5, (0, 255, 255), -1)
+        cv2.line(vis, (w // 2, int(center[1])), (int(center[0]), int(center[1])), (0, 255, 255), 2)
 
-    # Top dark telemetry banner
     cv2.rectangle(vis, (0, 0), (w, 92), (18, 18, 18), -1)
     mode_tag = "DRY-RUN" if dry_run else "LIVE-ESP32"
     err_str = f"{math.degrees(obs.heading_error_rad):+5.1f} deg" if obs.heading_error_rad is not None else "  N/A  "
     dist_str = f"{obs.distance_m:.2f} m" if obs.distance_m is not None else " N/A "
-    reproj_str = f"{meta['reproj_px']:.2f}px" if meta.get("reproj_px") is not None else "-"
 
-    line1 = f"[{mode_tag}] Step #{step_num} | t={obs.timestamp_s:5.1f}s | Tag:{meta.get('tag_id')} ({meta.get('method')})"
-    line2 = f"Heading: {err_str} | Dist: {dist_str} | Conf: {obs.confidence:.2f} | Reproj: {reproj_str}"
+    line1 = f"[{mode_tag}] Step #{step_num} | t={obs.timestamp_s:5.1f}s | ID:{ta.TARGET_ID} | Burst:{valid_count}/{sample_count}"
+    line2 = f"Heading: {err_str} | Dist: {dist_str} | Conf: {obs.confidence:.2f}"
     line3 = f"State: {cmd.state} -> Action: {cmd.action} (cycles={cmd.cycles}) | {cmd.reason}"
 
     color_state = (0, 255, 0) if cmd.state in ("APPROACH", "STOP") else (0, 200, 255)
@@ -375,35 +220,38 @@ def draw_hud(
 
 
 # -----------------------------
-# 5. Main Stop-and-Look Loop
+# 3. CLI & Main Stop-and-Look Loop
 # -----------------------------
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Sesame See(d) Live Closed-Loop Runner")
-    # Camera & vision
+    p = argparse.ArgumentParser(description="Sesame See(d) Integrated Closed-Loop Runner")
+    # Camera & vision (defaults pulled directly from target_acquisition.py)
     p.add_argument("--camera-backend", choices=["opencv", "picamera2"], default="opencv")
-    p.add_argument("--source", default="0", help="Camera index (0), device path, or stream URL")
-    p.add_argument("--width", type=int, default=640)
-    p.add_argument("--height", type=int, default=480)
-    p.add_argument("--fps", type=int, default=25)
-    p.add_argument("--calib", type=Path, default=None, help="Calibration file (.npz, .yaml, .json)")
-    p.add_argument("--hfov-deg", type=float, default=62.2, help="Fallback horizontal FOV if no --calib")
-    p.add_argument("--tag-family", default="tag36h11", choices=list(APRILTAG_DICTS.keys()))
-    p.add_argument("--tag-size-m", type=float, default=0.10, help="Physical black-border tag width in meters")
-    p.add_argument("--tag-id", type=int, default=None, help="Optional specific AprilTag ID to track")
-    p.add_argument("--mode", choices=["pose", "fallback"], default="pose", help="PnP pose or image-size fallback")
+    p.add_argument(
+        "--source",
+        default=str(ta.CAMERA_INDEX),
+        help="Camera index (0) or stream URL (default from target_acquisition.py)",
+    )
+    p.add_argument(
+        "--calib",
+        type=Path,
+        default=ta.CALIBRATION_PATH,
+        help="Path to camera_calibration.json",
+    )
+    p.add_argument("--tag-size-m", type=float, default=ta.TAG_SIZE_M, help="Outer black tag side length in meters")
+    p.add_argument("--tag-id", type=int, default=ta.TARGET_ID, help="AprilTag ID to track")
 
     # Control & ESP32
     p.add_argument("--esp-url", default="http://192.168.4.1", help="ESP32 Wi-Fi AP URL")
     p.add_argument("--dry-run", action="store_true", help="Run vision + controller without sending to ESP32")
     p.add_argument("--target-dist", type=float, default=0.40, help="Target stopping distance in meters")
+    p.add_argument("--min-confidence", type=float, default=0.50, help="Minimum confidence threshold (0-1)")
     p.add_argument("--align-enter-deg", type=float, default=8.0, help="Heading error threshold to enter ALIGN")
     p.add_argument("--align-exit-deg", type=float, default=5.0, help="Heading error threshold to exit ALIGN")
     p.add_argument("--flip-heading", action="store_true", help="Invert heading sign if robot turns away from tag")
     p.add_argument("--enable-search", action="store_true", help="Turn toward last seen side on target loss")
-    p.add_argument("--flush-frames", type=int, default=4, help="Buffered frames to discard after each move")
-    p.add_argument("--samples-per-step", type=int, default=3, help="Stationary frames per control decision")
-    p.add_argument("--settle-s", type=float, default=0.30, help="Chassis vibration settle delay after move")
+    p.add_argument("--samples-per-step", type=int, default=3, help="Fresh stationary frames averaged per step")
+    p.add_argument("--settle-s", type=float, default=0.35, help="Chassis vibration settle delay after move")
     p.add_argument("--max-steps", type=int, default=60, help="Hard safety cap on total control steps")
     p.add_argument("--keep-running-at-goal", action="store_true", help="Do not exit immediately on STOP goal")
 
@@ -411,21 +259,31 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--log-dir", type=Path, default=SCRIPT_DIR / "logs")
     p.add_argument("--trial-name", default=None, help="Optional filename prefix for trial logs/video")
     p.add_argument("--record-video", action="store_true", help="Save annotated MP4 video for demo/slides")
-    p.add_argument("--headless", action="store_true", help="Disable OpenCV GUI window (for SSH on Pi)")
+    p.add_argument("--headless", action="store_true", help="Disable OpenCV preview window (use over SSH)")
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
 
-    # Prepare trial output paths
+    # Apply any CLI overrides to target_acquisition before initializing its cached pipeline
+    ta.CALIBRATION_PATH = args.calib.resolve()
+    ta.TAG_SIZE_M = args.tag_size_m
+    ta.TARGET_ID = args.tag_id
+    ta._pipeline.cache_clear()
+    _, _, _, cal_size = ta._pipeline()
+    fw, fh = cal_size
+    print(
+        f"Loaded calibration ({fw}x{fh}) from {ta.CALIBRATION_PATH} | "
+        f"Tracking AprilTag ID {ta.TARGET_ID} ({ta.TAG_SIZE_M:.3f} m)"
+    )
+
     args.log_dir.mkdir(parents=True, exist_ok=True)
     stamp = args.trial_name or datetime.now().strftime("trial_%Y%m%d_%H%M%S")
     csv_path = args.log_dir / f"{stamp}.csv"
     jsonl_path = args.log_dir / f"{stamp}_observations.jsonl"
     video_path = args.log_dir / f"{stamp}_overlay.mp4"
 
-    # Graceful SIGINT/SIGTERM handling
     stop_requested = False
 
     def _handle_sig(_signum, _frame):
@@ -435,155 +293,185 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
 
-    cam = CameraSource(args.camera_backend, args.source, args.width, args.height, args.fps)
+    cam = LiveCameraReader(args.camera_backend, args.source, cal_size)
+    cam.start()
+
     esp: Optional[Esp32Client] = None
     writer: Optional[cv2.VideoWriter] = None
 
-    # Grab one initial frame to confirm true resolution before loading intrinsics
-    ok, first_frame = cam.read()
-    if not ok or first_frame is None:
-        cam.close()
-        raise RuntimeError("Could not read initial frame from camera.")
-    fh, fw = first_frame.shape[:2]
-
-    K, dist, is_cal = load_calibration(args.calib, fw, fh, args.hfov_deg)
-    estimator = AprilTagPoseEstimator(
-        family=args.tag_family,
-        tag_size_m=args.tag_size_m,
-        K=K,
-        dist=dist,
-        target_id=args.tag_id,
-        mode=args.mode,
-    )
-
     cfg = ControllerConfig(
         positive_heading_is_right=not args.flip_heading,
+        min_confidence=args.min_confidence,
+        # Burst median is already computed per stationary step; filter_window=1 avoids mixing pre-move poses
+        filter_window=1,
         target_distance_m=args.target_dist,
         align_enter_rad=math.radians(args.align_enter_deg),
         align_exit_rad=math.radians(args.align_exit_deg),
-        filter_window=max(1, args.samples_per_step),
         enable_search_turn=args.enable_search,
     )
     ctrl = VisionController(cfg)
 
-    if not args.dry_run:
-        esp = Esp32Client(base_url=args.esp_url, settle_s=args.settle_s)
-        print(f"Connected to ESP32 ({args.esp_url}) -> STAND")
-        esp.send_and_wait(MotionCommand(action="STAND", seq=0, face="stand"))
-    else:
-        print("Running in --dry-run mode (ESP32 commands disabled).")
-
-    if args.record_video:
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(str(video_path), fourcc, 5.0, (fw, fh))
-
-    csv_rows = []
-    trial_t0 = time.monotonic()
-
     try:
+        # Verify stream is live before powering motors
+        _, _, last_seq = cam.read_fresh(after_ts=time.monotonic(), timeout_s=5.0)
+        print(f"Camera stream online ({args.source}).")
+
+        if not args.dry_run:
+            esp = Esp32Client(base_url=args.esp_url, settle_s=args.settle_s)
+            print(f"Connected to ESP32 ({args.esp_url}) -> STAND")
+            esp.send_and_wait(MotionCommand(action="STAND", seq=0, face="stand"))
+        else:
+            print("Running in --dry-run mode (ESP32 commands disabled).")
+
+        if args.record_video:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(str(video_path), fourcc, 5.0, (fw, fh))
+
+        csv_rows = []
+        trial_t0 = time.monotonic()
+
         with jsonl_path.open("w", encoding="utf-8") as jf:
             for step_num in range(1, args.max_steps + 1):
                 if stop_requested:
                     break
 
-                # 1. Flush any stale frames buffered during the previous gait step
-                cam.flush(args.flush_frames)
+                # Capture N fresh frames strictly AFTER robot motion + settle finished
+                burst_after_ts = time.monotonic()
+                burst_valid: list[VisionObservation] = []
+                burst_all: list[VisionObservation] = []
+                latest_frame: Optional[np.ndarray] = None
+                latest_points: Optional[np.ndarray] = None
+                live = ta._LiveObservation()  # Reset previous each step so gait motion isn't penalized
 
-                # 2. Sample stationary frames so the median filter sees clean poses
-                latest_frame = None
-                latest_obs: Optional[TargetObservation] = None
-                latest_meta: dict = {}
-                latest_cmd: Optional[MotionCommand] = None
+                for _ in range(max(1, args.samples_per_step)):
+                    frame, cap_ts, last_seq = cam.read_fresh(
+                        after_ts=burst_after_ts, last_seq=last_seq, timeout_s=3.0
+                    )
+                    live.points = None
+                    token = ta._live_observation.set(live)
+                    try:
+                        raw_obs = ta.acquire_target(frame)
+                    finally:
+                        ta._live_observation.reset(token)
 
-                for _ in range(args.samples_per_step):
-                    ok, frame = cam.read()
-                    if not ok or frame is None:
-                        continue
-                    ts = time.monotonic() - trial_t0
-                    obs, meta = estimator.detect(frame, ts)
-                    cmd = ctrl.update(obs)
+                    rel_ts = cap_ts - trial_t0
+                    if raw_obs is None:
+                        obs = VisionObservation(rel_ts, False, None, None, 0.0)
+                    else:
+                        obs = VisionObservation(
+                            rel_ts,
+                            True,
+                            raw_obs.heading_error_rad,
+                            raw_obs.distance_m,
+                            raw_obs.confidence,
+                        )
+                        live.previous = raw_obs
+                        latest_points = live.points
+                        if obs.confidence >= args.min_confidence:
+                            burst_valid.append(obs)
 
+                    burst_all.append(obs)
                     jf.write(json.dumps(asdict(obs)) + "\n")
                     latest_frame = frame
-                    latest_obs = obs
-                    latest_meta = meta
-                    latest_cmd = cmd
 
-                if latest_frame is None or latest_obs is None or latest_cmd is None:
-                    print("[WARN] Camera frame capture failed; sending STOP.")
-                    if esp:
-                        esp.emergency_stop()
-                    break
+                assert latest_frame is not None and burst_all
 
-                # 3. Console status & annotated HUD
+                # Aggregate stationary burst into one clean observation for the controller
+                latest_ts = burst_all[-1].timestamp_s
+                if burst_valid:
+                    agg_obs = VisionObservation(
+                        timestamp_s=latest_ts,
+                        detected=True,
+                        heading_error_rad=statistics.median(o.heading_error_rad for o in burst_valid),
+                        distance_m=statistics.median(o.distance_m for o in burst_valid),
+                        confidence=statistics.median(o.confidence for o in burst_valid),
+                    )
+                else:
+                    # Keep highest-confidence raw detection (if any) so logs show why it was gated
+                    detected_raw = [o for o in burst_all if o.detected]
+                    agg_obs = (
+                        max(detected_raw, key=lambda o: o.confidence)
+                        if detected_raw
+                        else VisionObservation(latest_ts, False, None, None, 0.0)
+                    )
+
+                cmd = ctrl.update(agg_obs)
+
                 err_deg = (
-                    f"{math.degrees(latest_obs.heading_error_rad):+5.1f}deg"
-                    if latest_obs.heading_error_rad is not None
+                    f"{math.degrees(agg_obs.heading_error_rad):+5.1f}deg"
+                    if agg_obs.heading_error_rad is not None
                     else "  None  "
                 )
-                dist_txt = f"{latest_obs.distance_m:.2f}m" if latest_obs.distance_m is not None else " None "
+                dist_txt = f"{agg_obs.distance_m:.2f}m" if agg_obs.distance_m is not None else " None "
                 print(
-                    f"Step {step_num:02d} | t={latest_obs.timestamp_s:5.1f}s | det={str(latest_obs.detected):5s} | "
-                    f"err={err_deg} | dist={dist_txt} | conf={latest_obs.confidence:.2f} -> "
-                    f"{latest_cmd.state:11s} | {latest_cmd.action:10s} (cycles={latest_cmd.cycles}) [{latest_cmd.reason}]"
+                    f"Step {step_num:02d} | t={agg_obs.timestamp_s:5.1f}s | burst={len(burst_valid)}/{len(burst_all)} | "
+                    f"err={err_deg} | dist={dist_txt} | conf={agg_obs.confidence:.2f} -> "
+                    f"{cmd.state:11s} | {cmd.action:10s} (cycles={cmd.cycles}) [{cmd.reason}]"
                 )
 
-                hud = draw_hud(latest_frame, latest_obs, latest_cmd, latest_meta, step_num, args.dry_run)
+                hud = draw_hud(
+                    latest_frame,
+                    agg_obs,
+                    cmd,
+                    latest_points,
+                    step_num,
+                    args.dry_run,
+                    len(burst_valid),
+                    len(burst_all),
+                )
                 if writer is not None:
                     writer.write(hud)
                 if not args.headless:
                     cv2.imshow("Sesame See(d) Closed-Loop", hud)
-                    key = cv2.waitKey(1) & 0xFF
-                    if key in (ord("q"), 27):  # 'q' or ESC
+                    if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
                         print("Quit key pressed -> emergency STOP.")
                         break
 
-                # 4. Dispatch discrete step to ESP32 and wait for busy==false + settle
                 ack_ok = ""
                 step_t0 = time.monotonic()
                 if esp is not None:
                     try:
-                        ack = esp.send_and_wait(latest_cmd)
+                        ack = esp.send_and_wait(cmd)
                         ack_ok = str(ack.get("ack", False))
                     except Exception as exc:
                         print(f"[ERROR] ESP32 communication failed: {exc}")
                         esp.emergency_stop()
                         ack_ok = f"error:{exc}"
                         break
+                    # Avoid tight polling loops when stationary in SEARCH / TARGET_LOST
+                    if cmd.action == "STOP" and cmd.state != State.STOP.value:
+                        time.sleep(0.25)
                 else:
-                    time.sleep(0.15)  # Pace dry-run display
+                    time.sleep(0.15)
 
                 step_elapsed = time.monotonic() - step_t0
 
-                # 5. Record trial row
                 csv_rows.append({
                     "step": step_num,
-                    "timestamp_s": round(latest_obs.timestamp_s, 3),
-                    "detected": latest_obs.detected,
-                    "tag_id": latest_meta.get("tag_id"),
-                    "method": latest_meta.get("method"),
-                    "calibrated": is_cal,
-                    "heading_error_rad": latest_obs.heading_error_rad,
+                    "timestamp_s": round(agg_obs.timestamp_s, 3),
+                    "detected": agg_obs.detected,
+                    "burst_valid": len(burst_valid),
+                    "burst_total": len(burst_all),
+                    "tag_id": ta.TARGET_ID,
+                    "heading_error_rad": agg_obs.heading_error_rad,
                     "heading_error_deg": (
-                        math.degrees(latest_obs.heading_error_rad)
-                        if latest_obs.heading_error_rad is not None
+                        math.degrees(agg_obs.heading_error_rad)
+                        if agg_obs.heading_error_rad is not None
                         else None
                     ),
-                    "distance_m": latest_obs.distance_m,
-                    "confidence": latest_obs.confidence,
-                    "reproj_px": latest_meta.get("reproj_px"),
-                    "state": latest_cmd.state,
-                    "action": latest_cmd.action,
-                    "cycles": latest_cmd.cycles,
-                    "seq": latest_cmd.seq,
-                    "reason": latest_cmd.reason,
+                    "distance_m": agg_obs.distance_m,
+                    "confidence": agg_obs.confidence,
+                    "state": cmd.state,
+                    "action": cmd.action,
+                    "cycles": cmd.cycles,
+                    "seq": cmd.seq,
+                    "reason": cmd.reason,
                     "esp_ack": ack_ok,
                     "step_elapsed_s": round(step_elapsed, 3),
                 })
 
-                # 6. Clean exit when target distance is reached
-                if latest_cmd.state == State.STOP.value and not args.keep_running_at_goal:
-                    print(f"Goal reached at step {step_num} ({latest_cmd.reason}). Trial complete.")
+                if cmd.state == State.STOP.value and not args.keep_running_at_goal:
+                    print(f"Goal reached at step {step_num} ({cmd.reason}). Trial complete.")
                     break
 
     finally:
@@ -595,7 +483,7 @@ def main() -> None:
         if not args.headless:
             cv2.destroyAllWindows()
 
-        if csv_rows:
+        if "csv_rows" in locals() and csv_rows:
             with csv_path.open("w", newline="", encoding="utf-8") as f:
                 w_csv = csv.DictWriter(f, fieldnames=list(csv_rows[0].keys()))
                 w_csv.writeheader()
