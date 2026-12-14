@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sesame Gait Control</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px system-ui, sans-serif;
+      background: #101812;
+      color: #edf5eb;
+      --panel: #17231a;
+      --border: #33483a;
+      --muted: #a9beab;
+      --accent: #bcf183;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 1280px; margin: auto; padding: clamp(20px, 4vw, 54px); }
+    header { display: flex; justify-content: space-between; align-items: end; gap: 18px; flex-wrap: wrap; margin-bottom: 26px; }
+    h1 { margin: 0; font-size: clamp(1.85rem, 4vw, 3.15rem); letter-spacing: -.055em; }
+    h2 { margin: 0; font-size: 1.05rem; }
+    .movement { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+    .status { color: var(--muted); font-size: .88rem; }
+    button {
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #15200f;
+      border-radius: 8px;
+      padding: .7rem 1rem;
+      font: 650 .92rem system-ui, sans-serif;
+      cursor: pointer;
+    }
+    button[aria-pressed="true"] { background: #f9bc9e; border-color: #f9bc9e; color: #251a14; }
+    button:disabled { opacity: .55; cursor: default; }
+    button:focus-visible { outline: 2px solid white; outline-offset: 3px; }
+    #error { color: #ffbe9d; margin: 0 0 18px; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+    section { overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+    section > h2 { padding: 16px 18px; border-bottom: 1px solid var(--border); }
+    img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #0a110b; }
+    .scroll { max-height: 540px; overflow: auto; }
+    table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: .84rem; }
+    th, td { padding: 11px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { position: sticky; top: 0; color: var(--muted); background: var(--panel); }
+    td:nth-child(2) { font-family: ui-monospace, monospace; }
+    td:last-child { overflow-wrap: anywhere; }
+    .ack { color: var(--accent); }
+    .failed { color: #ffbe9d; }
+    #empty { margin: 0; padding: 18px; color: var(--muted); }
+    @media (max-width: 800px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Sesame Gait Control</h1>
+      <div class="movement">
+        <span class="status" id="status" role="status">Connecting to the Pi…</span>
+        <button id="initialize" type="button" disabled>Initialize servos</button>
+        <button id="movement" type="button" aria-pressed="false" disabled>Enable movement</button>
+      </div>
+    </header>
+    <p id="error" role="alert" hidden></p>
+    <div class="layout">
+      <section aria-labelledby="video-title">
+        <h2 id="video-title">Live detection</h2>
+        <img src="/detection.mjpg" alt="Live camera feed with AprilTag detection overlay">
+      </section>
+      <section aria-labelledby="history-title">
+        <h2 id="history-title">ESP32 POST history</h2>
+        <p id="empty">No commands sent yet.</p>
+        <div class="scroll">
+          <table aria-labelledby="history-title" hidden>
+            <thead><tr><th scope="col">Time</th><th scope="col">Command</th><th scope="col">Seq</th><th scope="col">Result</th></tr></thead>
+            <tbody id="history"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script>
+    const button = document.querySelector("#movement");
+    const initialize = document.querySelector("#initialize");
+    const status = document.querySelector("#status");
+    const error = document.querySelector("#error");
+    const empty = document.querySelector("#empty");
+    const history = document.querySelector("#history");
+    const time = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
+    let state;
+    let changing = false;
+    let connected = false;
+    let revision = 0;
+    let displayedHistory;
+    let requestError = "";
+
+    function render() {
+      const enabled = state?.enabled ?? false;
+      const initializing = state?.initializing ?? false;
+      button.textContent = enabled ? "Disable movement" : "Enable movement";
+      button.setAttribute("aria-pressed", String(enabled));
+      button.disabled = changing || !connected || state.stopping || initializing || (!enabled && !state.available);
+      initialize.textContent = initializing ? "Cancel initialization" : "Initialize servos";
+      initialize.disabled = changing || !connected || !state.configured || enabled || state.stopping;
+      status.textContent = !connected ? "Pi disconnected"
+        : state.stopping ? "Sending STOP…"
+        : initializing ? "Initializing servos…"
+        : enabled ? "Movement enabled"
+        : !state.available ? "Movement unavailable"
+        : "Movement disabled";
+      const unavailable = connected && !state.available && !state.configured
+        ? "Set ESP32_IP in main.py to enable movement." : "";
+      error.textContent = requestError || state?.error || unavailable;
+      error.hidden = !error.textContent;
+      if (!state) return;
+
+      const historyKey = JSON.stringify(state.history);
+      if (historyKey === displayedHistory) return;
+      displayedHistory = historyKey;
+      empty.hidden = state.history.length > 0;
+      history.closest("table").hidden = !empty.hidden;
+      history.replaceChildren(...state.history.map(entry => {
+        const row = document.createElement("tr");
+        row.insertCell().textContent = time.format(new Date(entry.time));
+        row.insertCell().textContent = entry.action;
+        row.insertCell().textContent = entry.sequence ?? "—";
+        const result = row.insertCell();
+        result.className = entry.result === "Failed" ? "failed" : "ack";
+        result.textContent = entry.detail ? `${entry.result} · ${entry.detail}` : entry.result;
+        return row;
+      }));
+    }
+
+    async function refresh() {
+      if (changing) return;
+      const startedAt = revision;
+      try {
+        const response = await fetch("/api/control", { signal: AbortSignal.timeout(3000) });
+        if (!response.ok) throw new Error("Unable to read Pi status.");
+        const snapshot = await response.json();
+        if (revision !== startedAt) return;
+        state = snapshot;
+        if (!connected) requestError = "";
+        connected = true;
+      } catch (err) {
+        if (revision !== startedAt) return;
+        connected = false;
+        requestError = "Unable to reach the Pi. The movement state is unknown.";
+      }
+      render();
+    }
+
+    async function poll() {
+      await refresh();
+      setTimeout(poll, 500);
+    }
+
+    async function change(path, payload) {
+      changing = true;
+      revision++;
+      requestError = "";
+      render();
+      try {
+        const response = await fetch(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(5000),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error);
+        state = result;
+      } catch (err) {
+        requestError = err.message;
+      } finally {
+        changing = false;
+        await refresh();
+      }
+    }
+
+    button.addEventListener("click", () => change("/api/movement", { enabled: !state.enabled }));
+    initialize.addEventListener("click", () => {
+      if (state.initializing) {
+        change("/api/movement", { enabled: false });
+      } else {
+        change("/api/initialize", {});
+      }
+    });
+
+    poll();
+  </script>
+</body>
+</html>

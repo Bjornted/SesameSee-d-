@@ -6,7 +6,7 @@ import cv2
 
 URL = "http://raspberrypi.local:8000/stream.mjpg"
 
-CAMERA_DATA_DIR = Path("camera_data")
+CAMERA_DATA_DIR = Path(__file__).resolve().parents[1] / "camera_data"
 SAVE_DIR = CAMERA_DATA_DIR / "other_images"
 VIDEO_DIR = CAMERA_DATA_DIR / "videos"
 FALLBACK_FPS = 30.0
